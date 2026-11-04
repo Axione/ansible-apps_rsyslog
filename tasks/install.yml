@@ -1,12 +1,14 @@
 ---
-- name: "Check for rsyslog dir"
-  ansible.builtin.stat:
-    path: "{{ rsyslog_working_dir }}"
-  changed_when: false
-  register: rsyslog_install
+- name: "Check if rsyslog package is installed"
+  ansible.builtin.package_facts:
+    manager: auto
+
+- name: "Determine whether install tasks are needed"
+  ansible.builtin.set_fact:
+    __rsyslog_needs_install: "{{ 'rsyslog' not in ansible_facts.packages }}"
 
 - name: "Install tasks"
-  when: not rsyslog_install.stat.exists
+  when: __rsyslog_needs_install | bool
   block:
     - name: "REDHAT: Add repository"
       ansible.builtin.yum_repository:
@@ -14,7 +16,7 @@
         description: "Adiscon RHEL-$releasever - local packages for $basearch"
         baseurl: "http://rpms.adiscon.com/v8-stable-daily/rhel-$releasever/$basearch"
         enabled: true
-        gpgcheck: false
+        gpgcheck: true
         gpgkey: "https://rpms.adiscon.com/RPM-GPG-KEY-Adiscon"
         protect: true
       when: ansible_facts.distribution == 'RedHat'
@@ -23,6 +25,7 @@
       ansible.builtin.package:
         name: rsyslog
         state: present
+      become: true
       register: __pkg_result
       retries: 12
       delay: 10
@@ -33,42 +36,87 @@
         path: "{{ rsyslog_working_dir }}"
         owner: "{{ rsyslog_user }}"
         group: "{{ rsyslog_group }}"
-        mode: "0755"
+        mode: "0750"
         state: directory
+      become: true
 
     - name: "Start and enable service"
-      ansible.builtin.service:
+      ansible.builtin.systemd_service:
         name: rsyslog
         state: started
         enabled: true
-        daemon_reload: true
+      become: true
 
-- name: "Update global configuration file"
-  ansible.builtin.template:
-    src: rsyslog.conf.j2
-    dest: /etc/rsyslog.conf
-    owner: "{{ rsyslog_user }}"
-    group: "{{ rsyslog_group }}"
-    mode: "0640"
-  notify: Restart rsyslog
+- name: "Render candidate rsyslog configuration (rendered locally, not yet deployed)"
+  ansible.builtin.set_fact:
+    __rsyslog_conf_content: "{{ lookup('ansible.builtin.template', 'rsyslog.conf.j2') }}"
+
+- name: "Deploy and validate global configuration file (auto-rollback on failure)"
+  become: true
+  block:
+    - name: "Write candidate configuration to /etc/rsyslog.conf (backup kept)"
+      ansible.builtin.copy:
+        content: "{{ __rsyslog_conf_content }}"
+        dest: /etc/rsyslog.conf
+        owner: "{{ rsyslog_user }}"
+        group: "{{ rsyslog_group }}"
+        mode: "0640"
+        backup: true
+      register: __rsyslog_conf_deployed
+      notify: Restart rsyslog
+
+    - name: "Validate full configuration syntax"
+      ansible.builtin.command: "rsyslogd -N1"
+      changed_when: false
+      register: __rsyslog_conf_check
+      failed_when: __rsyslog_conf_check.rc != 0
+  rescue:
+    - name: "Rollback to previous configuration (validation failed)"
+      ansible.builtin.copy:
+        src: "{{ __rsyslog_conf_deployed.backup_file }}"
+        dest: /etc/rsyslog.conf
+        owner: "{{ rsyslog_user }}"
+        group: "{{ rsyslog_group }}"
+        mode: "0640"
+        remote_src: true
+      when: __rsyslog_conf_deployed.backup_file is defined
+
+    - name: "Fail loudly after rollback"
+      ansible.builtin.fail:
+        msg: >-
+          Rendered rsyslog.conf failed validation (see rsyslogd -N1 output above)
+          and was rolled back to the previous working configuration.
 
 - name: "Add custom configuration files"
   ansible.builtin.template:
     src: "custom.conf.j2"
-    dest: "/etc/rsyslog.d/{{  item.name }}.conf"
+    dest: "/etc/rsyslog.d/{{ item.name if item.name.endswith('.conf') else item.name ~ '.conf' }}"
     owner: "{{ rsyslog_user }}"
     group: "{{ rsyslog_group }}"
     mode: "0640"
-  when:
-    - rsyslog_d_custom is defined and rsyslog_d_custom | length > 0
-  with_items: "{{ rsyslog_d_custom }}"
+    backup: true
+  become: true
+  loop: "{{ rsyslog_d_custom }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: rsyslog_d_custom | default([]) | length > 0
   notify: Restart rsyslog
+
+- name: "Validate full configuration syntax"
+  ansible.builtin.command: "rsyslogd -N1"
+  changed_when: false
+  register: __rsyslog_conf_check
+  # rsyslogd -N1 exits 1 on ANY diagnostic output, including harmless
+  # warnings (e.g. "imfile: no files configured to be monitored" when no
+  # input() is defined yet). Only fail on actual parse/config errors,
+  # identifiable by the "rsyslogd: error" prefix rsyslog itself uses.
+  failed_when: __rsyslog_conf_check.stderr is search('(?i)rsyslogd:\s*error')
 
 - name: "Remove configurations"
   ansible.builtin.file:
-    dest: "/etc/rsyslog.d/{{ item }}"
+    path: "/etc/rsyslog.d/{{ item }}"
     state: absent
-  when:
-    - rsyslog_d_remove is defined and rsyslog_d_remove | length > 0
-  with_items: "{{ rsyslog_d_remove }}"
+  become: true
+  loop: "{{ rsyslog_d_remove }}"
+  when: rsyslog_d_remove | default([]) | length > 0
   notify: Restart rsyslog
